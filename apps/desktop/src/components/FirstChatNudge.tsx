@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Gauge, Network, X } from "lucide-react";
+import { joinMesh } from "../lib/invoke";
 
 const STORAGE_KEY = "hivebear.firstChatNudge.dismissed.v1";
 
@@ -18,6 +20,7 @@ function dismissForGood() {
  */
 export default function FirstChatNudge({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
+  const [joining, setJoining] = useState(false);
 
   const go = (path: string) => {
     dismissForGood();
@@ -35,10 +38,18 @@ export default function FirstChatNudge({ onClose }: { onClose: () => void }) {
         See how fast your machine is — run a 30s benchmark →
       </button>
       <button
-        onClick={() => go("/mesh")}
-        className="interactive-hover hidden items-center gap-1 text-[11px] text-text-muted hover:text-text-secondary sm:inline-flex"
+        disabled={joining}
+        onClick={async () => {
+          // Join in one click, then show the Mesh page so the result is
+          // visible. It used to only navigate there, leaving the user to
+          // find the Join button themselves.
+          setJoining(true);
+          try { await joinMesh(); } catch { /* already toasted */ }
+          go("/mesh");
+        }}
+        className="interactive-hover hidden items-center gap-1 text-[11px] text-text-muted hover:text-text-secondary disabled:opacity-60 sm:inline-flex"
       >
-        <Network size={11} aria-hidden /> Join the hive
+        <Network size={11} aria-hidden /> {joining ? "Joining…" : "Join the hive"}
       </button>
       <button
         onClick={() => { dismissForGood(); onClose(); }}

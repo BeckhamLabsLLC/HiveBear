@@ -1,6 +1,21 @@
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Network, Users, WifiOff } from "lucide-react";
 import { useMeshPulse } from "../hooks/useMeshPulse";
+import { getNetworkPeerCount } from "../lib/invoke";
+
+/** Network-wide count; the Rust side caches it for five minutes. */
+function useNetworkPeerCount(): number | null {
+  const [count, setCount] = useState<number | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const tick = () => getNetworkPeerCount().then((n) => { if (!cancelled) setCount(n); }).catch(() => {});
+    tick();
+    const id = setInterval(tick, 300_000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, []);
+  return count;
+}
 
 /**
  * Compact mesh-status widget for the Dashboard header.
@@ -16,9 +31,10 @@ import { useMeshPulse } from "../hooks/useMeshPulse";
  */
 export default function MeshStatusPill() {
   const { status, loading, error } = useMeshPulse();
+  const network = useNetworkPeerCount();
   const navigate = useNavigate();
 
-  const { label, tone, icon, title } = describe(status, loading, error);
+  const { label, tone, icon, title } = describe(status, loading, error, network);
 
   return (
     <button
@@ -49,6 +65,7 @@ function describe(
   status: ReturnType<typeof useMeshPulse>["status"],
   loading: boolean,
   error: boolean,
+  network: number | null,
 ) {
   if (loading && !status) {
     return {
@@ -65,10 +82,14 @@ function describe(
     };
   }
   if (!status || !status.running) {
+    // Show who is out there: the local count is always 0 before joining.
     return {
-      label: "Mesh idle",
+      label: network ? `Mesh idle · ${network} online` : "Mesh idle",
       tone: "idle" as const,
       icon: <Network size={12} aria-hidden />,
+      title: network
+        ? `${network} peer${network === 1 ? " is" : "s are"} on the hive right now. Click to join.`
+        : undefined,
     };
   }
   // Running locally but unregistered is not "connecting" — nothing will
@@ -79,6 +100,7 @@ function describe(
       label: "Mesh offline",
       tone: "error" as const,
       icon: <WifiOff size={12} aria-hidden />,
+      title: status.last_error ?? undefined,
     };
   }
   // Registered with nobody else online is a settled state, not a pending

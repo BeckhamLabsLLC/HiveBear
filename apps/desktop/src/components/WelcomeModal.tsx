@@ -4,7 +4,7 @@ import { ArrowRight, Check, Cpu, Download, Loader, Network, ShieldCheck, Sparkle
 import { invoke } from "@tauri-apps/api/core";
 import Toggle from "./ui/Toggle";
 import { useAppReady, whenAppReady } from "../hooks/useAppReady";
-import { getConfig, getHardwareProfile, getRecommendations, saveConfig } from "../lib/invoke";
+import { getConfig, getHardwareProfile, getRecommendations, joinMesh, saveConfig } from "../lib/invoke";
 import { firstModel } from "../lib/firstModel";
 import { requestInstall, type InstallRequest } from "../lib/pendingInstall";
 import type { HardwareProfile, ModelRecommendation } from "../types";
@@ -74,6 +74,7 @@ const SLIDES: Slide[] = [
   },
 ];
 
+const MESH_SLIDE = 1;
 const PRIVACY_SLIDE = 2;
 
 /**
@@ -104,6 +105,9 @@ export default function WelcomeModal() {
   const ready = useAppReady();
   const [index, setIndex] = useState(0);
   const [usageEvents, setUsageEvents] = useState(true);
+  // Off unless the user flips it: joining binds a socket and can raise a
+  // firewall prompt, so it stays an explicit choice.
+  const [joinOnFinish, setJoinOnFinish] = useState(false);
   const [profile, setProfile] = useState<HardwareProfile | null>(null);
   const [recs, setRecs] = useState<ModelRecommendation[] | null>(null);
 
@@ -125,8 +129,11 @@ export default function WelcomeModal() {
     void saveOnboardingChoices(usageEvents).then(() => {
       // The Dashboard shows the download progress; see lib/pendingInstall.
       if (install) requestInstall(install);
+      // After the config save above, which would otherwise race join_mesh's
+      // own write of mesh.enabled / auto_join.
+      if (joinOnFinish) void joinMesh().catch(() => {});
     });
-  }, [usageEvents]);
+  }, [usageEvents, joinOnFinish]);
   const next = useCallback(() => {
     if (index >= SLIDES.length - 1) finish();
     else setIndex((i) => i + 1);
@@ -175,6 +182,16 @@ export default function WelcomeModal() {
                   </li>
                 ))}
               </ul>
+            )}
+
+            {index === MESH_SLIDE && (
+              <div className="mt-4 flex items-start justify-between gap-3 rounded-[var(--radius-md)] border border-border bg-surface px-3 py-2.5">
+                <p className="text-xs leading-relaxed text-text-secondary">
+                  Join the mesh when I finish. You can leave any time from the Mesh page or
+                  Settings.
+                </p>
+                <Toggle checked={joinOnFinish} onChange={setJoinOnFinish} />
+              </div>
             )}
 
             {index === PRIVACY_SLIDE && (

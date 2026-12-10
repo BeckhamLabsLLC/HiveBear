@@ -174,7 +174,9 @@ export default function MeshStatus() {
                     : connection.registered
                     ? `Node ${connection.node_id?.slice(0, 12)}… registered and sending heartbeats`
                     : connection.running
-                      ? "The coordination server is unreachable, so other peers cannot find you. Retrying in the background."
+                      ? connection.last_error
+                        ? `Other peers cannot find you yet: ${connection.last_error}. Retrying every minute.`
+                        : "The coordination server is unreachable, so other peers cannot find you. Retrying in the background."
                       : connection.last_error
                         ? `Last attempt failed: ${connection.last_error}`
                         : "Join to share idle compute with other bears. Nothing is shared until you do."}

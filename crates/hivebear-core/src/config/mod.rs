@@ -119,7 +119,11 @@ fn default_stun_servers() -> Vec<String> {
 }
 
 fn default_relay_servers() -> Vec<String> {
-    vec!["relay.hivebear.com:3478".into()]
+    // No relay is deployed yet: relay.hivebear.com has no DNS record, so
+    // peers behind symmetric NAT were steered to a host that does not exist.
+    // Empty makes them try a direct connection instead. Add a server here
+    // once one is actually running.
+    Vec::new()
 }
 
 fn default_compression() -> String {

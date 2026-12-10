@@ -27,6 +27,10 @@ pub const EVENT_MODEL_INSTALLED: &str = "model_installed";
 pub const EVENT_FIRST_INFERENCE: &str = "first_inference";
 /// A benchmark was shared to the leaderboard.
 pub const EVENT_BENCHMARK_SHARED: &str = "benchmark_shared";
+/// The user turned the mesh on (desktop Join, `mesh start`, `contribute`).
+pub const EVENT_MESH_JOIN_ATTEMPTED: &str = "mesh_join_attempted";
+/// The coordination server accepted this install's node for the first time.
+pub const EVENT_MESH_REGISTERED: &str = "mesh_registered";
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const INSTALL_ID_FILE: &str = "install_id";

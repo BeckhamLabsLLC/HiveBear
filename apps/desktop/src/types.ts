@@ -109,6 +109,8 @@ export interface Config {
 
 export interface MeshConfig {
   enabled: boolean;
+  /** Rejoin the mesh at launch. Set together with `enabled` by Join. */
+  auto_join: boolean;
   port: number;
   coordination_server: string;
   tier: string;

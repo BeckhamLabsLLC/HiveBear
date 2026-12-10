@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useConfig, useStorageReport } from "../hooks/useConfig";
 import { formatBytes } from "../types";
 import type { Config } from "../types";
-import { deleteCloudApiKey, getCloudApiKeys, setCloudApiKey } from "../lib/invoke";
+import { deleteCloudApiKey, getCloudApiKeys, joinMesh, leaveMesh, setCloudApiKey } from "../lib/invoke";
 import { Card, Button, Toggle, Surface, Badge } from "../components/ui";
 import { Save, Loader, Eye, EyeOff, Cloud, Check, ChevronDown, ExternalLink } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -163,8 +163,22 @@ export default function Settings() {
 
           {/* Mesh */}
           <SettingsSection id="Mesh" refs={sectionRefs}>
-            <Field label="Enable Mesh" hint="Join P2P network to share distributed compute">
-              <Toggle checked={form.mesh.enabled} onChange={(v) => setForm({ ...form, mesh: { ...form.mesh, enabled: v } })} />
+            <Field label="Join the Mesh" hint="Share idle compute with other bears. Takes effect immediately.">
+              {/* Joins or leaves right away. This used to flip a field in the
+                  draft form, which saved `enabled` but never started a node
+                  or set auto_join, so turning it on did nothing. */}
+              <Toggle
+                checked={form.mesh.enabled && form.mesh.auto_join}
+                onChange={async (v) => {
+                  try {
+                    if (v) await joinMesh(); else await leaveMesh();
+                    setForm((f) => f && ({
+                      ...f,
+                      mesh: { ...f.mesh, enabled: v || f.mesh.enabled, auto_join: v },
+                    }));
+                  } catch { /* joinMesh/leaveMesh already toasted the reason */ }
+                }}
+              />
             </Field>
             <Field label="Port" hint="QUIC transport port (1024-65535)">
               <input type="number" min={1024} max={65535} value={form.mesh.port}

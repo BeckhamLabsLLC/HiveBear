@@ -48,6 +48,9 @@ pub struct MeshNode {
     /// `running`: the local node can be listening happily while the
     /// coordinator is unreachable, and the UI must not conflate the two.
     registered: std::sync::atomic::AtomicBool,
+    /// Why the last registration attempt failed, cleared on success. The
+    /// desktop shows it so "Mesh offline" comes with a reason.
+    registration_error: std::sync::Mutex<Option<String>>,
     shutdown: Arc<Notify>,
 }
 
@@ -79,9 +82,10 @@ impl MeshNode {
             local_info: tokio::sync::RwLock::new(None),
             min_reputation: 0.0,
             stun_servers: vec!["stun.l.google.com:19302".into()],
-            relay_servers: vec!["relay.hivebear.com:3478".into()],
+            relay_servers: Vec::new(),
             running: std::sync::atomic::AtomicBool::new(false),
             registered: std::sync::atomic::AtomicBool::new(false),
+            registration_error: std::sync::Mutex::new(None),
             shutdown: Arc::new(Notify::new()),
         }
     }
@@ -107,9 +111,10 @@ impl MeshNode {
             local_info: tokio::sync::RwLock::new(None),
             min_reputation: 0.0,
             stun_servers: vec!["stun.l.google.com:19302".into()],
-            relay_servers: vec!["relay.hivebear.com:3478".into()],
+            relay_servers: Vec::new(),
             running: std::sync::atomic::AtomicBool::new(false),
             registered: std::sync::atomic::AtomicBool::new(false),
+            registration_error: std::sync::Mutex::new(None),
             shutdown: Arc::new(Notify::new()),
         }
     }
@@ -141,11 +146,42 @@ impl MeshNode {
         match self.discovery.register(&info).await {
             Ok(()) => {
                 info!("Re-registered with the coordination server");
-                self.registered
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.mark_registered();
             }
-            Err(e) => debug!("Re-registration failed, will retry: {e}"),
+            Err(e) => {
+                debug!("Re-registration failed, will retry: {e}");
+                self.mark_unregistered(e.to_string());
+            }
         }
+    }
+
+    /// Record a successful register or heartbeat.
+    fn mark_registered(&self) {
+        self.registered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut err) = self.registration_error.lock() {
+            *err = None;
+        }
+        // Once per install: the funnel step after "tried to join". A no-op
+        // after the first success, and when usage counts are turned off.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(hivebear_core::usage::send_usage_event_once(
+                hivebear_core::usage::EVENT_MESH_REGISTERED,
+            ));
+        }
+    }
+
+    fn mark_unregistered(&self, reason: String) {
+        self.registered
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut err) = self.registration_error.lock() {
+            *err = Some(reason);
+        }
+    }
+
+    /// Why the coordination server has not accepted this node, if it hasn't.
+    pub fn registration_error(&self) -> Option<String> {
+        self.registration_error.lock().ok().and_then(|e| e.clone())
     }
 
     /// Record the outcome of a verification challenge against a peer.
@@ -205,20 +241,23 @@ impl MeshNode {
         // nothing can claim we are on the hive when we are not.
         *self.local_info.write().await = Some(local_info.clone());
         let registration = self.discovery.register(&local_info).await;
-        let registered = registration.is_ok();
-        self.registered
-            .store(registered, std::sync::atomic::Ordering::Relaxed);
         self.running
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
         match registration {
-            Ok(()) => info!("Mesh node {} is running and registered", self.local_id),
-            Err(e) => warn!(
-                "Mesh node {} is running but NOT registered with the coordination \
+            Ok(()) => {
+                self.mark_registered();
+                info!("Mesh node {} is running and registered", self.local_id)
+            }
+            Err(e) => {
+                self.mark_unregistered(e.to_string());
+                warn!(
+                    "Mesh node {} is running but NOT registered with the coordination \
                  server ({e}); it will retry on the next heartbeat. Peers cannot \
                  discover this node until then.",
-                self.local_id
-            ),
+                    self.local_id
+                )
+            }
         }
         Ok(())
     }
@@ -258,14 +297,14 @@ impl MeshNode {
                             Ok(()) => {
                                 if !node.is_registered() {
                                     info!("Re-established contact with the coordination server");
+                                    node.mark_registered();
                                 }
-                                node.registered.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                             Err(e) => {
                                 if node.is_registered() {
                                     warn!("Lost contact with the coordination server: {e}");
                                 }
-                                node.registered.store(false, std::sync::atomic::Ordering::Relaxed);
+                                node.mark_unregistered(e.to_string());
                                 // register() ran exactly once, at startup. A
                                 // coordinator restart, or a registration that
                                 // failed on the way up, therefore left the
@@ -717,6 +756,26 @@ mod tests {
         let discovery = Arc::new(MockDiscovery::new());
 
         MeshNode::new(transport, discovery, MeshTier::Free, None)
+    }
+
+    // A plain #[test], not tokio: without a runtime, mark_registered cannot
+    // spawn the usage event, so this never sends anything anywhere.
+    #[test]
+    fn registration_error_is_kept_until_registration_succeeds() {
+        let node = make_node();
+        assert!(!node.is_registered());
+        assert_eq!(node.registration_error(), None);
+
+        node.mark_unregistered("Coordination server returned 403 Forbidden".into());
+        assert!(!node.is_registered());
+        assert_eq!(
+            node.registration_error().as_deref(),
+            Some("Coordination server returned 403 Forbidden")
+        );
+
+        node.mark_registered();
+        assert!(node.is_registered());
+        assert_eq!(node.registration_error(), None);
     }
 
     #[test]

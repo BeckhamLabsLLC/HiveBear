@@ -267,6 +267,15 @@ export function leaveMesh(): Promise<void> {
   return invoke("leave_mesh");
 }
 
+/**
+ * Peers the coordination server has seen in the last five minutes, network
+ * wide. null when it cannot be reached. Cached for five minutes on the Rust
+ * side, so polling this is cheap.
+ */
+export function getNetworkPeerCount(): Promise<number | null> {
+  return invoke("get_network_peer_count", undefined, { silent: true });
+}
+
 export function getMeshConnectionStatus(): Promise<MeshConnectionStatus> {
   // Called on a timer — silence toasts to avoid spamming on transient errors.
   return invoke("get_mesh_connection_status", undefined, { silent: true });
