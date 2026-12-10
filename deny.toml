@@ -17,7 +17,11 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # several were wrong (2024-0370 was labelled "bincode", it is proc-macro-error;
 # 2024-0436 was labelled "fxhash", it is paste). Labels below are verified.
 #
-# Next review: 2026-11-11. Re-verify each ID against the DB — do not just move the date.
+# 2026-12-09: fixed by upgrading quinn-udp, url, cookie, serde_json, chacha20,
+# pin-project-lite and rusqlite 0.43 (bundled SQLite >= 3.54, RUSTSEC-2026-0459).
+# Ignored only where no fixed version is reachable; each entry says why.
+#
+# Next review: 2027-02-09. Re-verify each ID against the DB — do not just move the date.
 ignore = [
     # ── zip extraction advisories, on copies we cannot upgrade yet ──
     # zip 1.1 (candle-core 0.8) only reads .npz members by name and never calls
@@ -29,6 +33,18 @@ ignore = [
     "RUSTSEC-2026-0368",  # zip: extract() symlink targets escape destination.
     "RUSTSEC-2026-0369",  # zip: permissions applied through symlinks.
     "RUSTSEC-2026-0429",  # zip: extract() aborts on huge symlink entry.
+    # Added 2026-12-09, same two copies. Neither path opens AES-encrypted
+    # entries or uses ZipStreamReader: candle reads .npz members by name and
+    # the updater archive is signature-checked before it is opened.
+    "RUSTSEC-2026-0545",  # zip: AES entries returned without MAC check when truncated.
+    "RUSTSEC-2026-0548",  # zip: ZipStreamReader local-header vs central-directory names.
+
+    # ── curve25519-dalek 4 (via ed25519-dalek 2): AVX-512 IFMA backend bug ──
+    # That backend only compiles with `curve25519_dalek_backend = "simd"` on a
+    # nightly compiler (src/backend/mod.rs). We build on pinned stable and
+    # never set the cfg, so the affected code is not in our binaries. The fix
+    # is curve25519-dalek 5, which needs ed25519-dalek 3. Move when it lands.
+    "RUSTSEC-2026-0620",  # curve25519-dalek: AVX-512 scalar multiplication bug.
 
     # ── Tauri v2 Linux/macOS build chain: unmaintained, compile-time only ──
     "RUSTSEC-2024-0370",  # proc-macro-error: unmaintained proc-macro helper.
@@ -44,6 +60,9 @@ ignore = [
     "RUSTSEC-2025-0098",  # unic-ucd-version: unmaintained.
     "RUSTSEC-2025-0100",  # unic-ucd-ident: unmaintained.
     "RUSTSEC-2025-0119",  # number_prefix: unmaintained byte-size formatter (indicatif).
+    "RUSTSEC-2026-0441",  # pin-utils: unmaintained pinning macros (futures-util).
+    "RUSTSEC-2026-0543",  # chrono: unmaintained notice, no defect named. Used
+                          # for timestamps throughout; no drop-in successor yet.
 
     # ── bincode: unmaintained, and we use it directly for the mesh wire format ──
     # Not a known vulnerability, but this is the one entry here with real blast
