@@ -8,7 +8,7 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::chat_template;
@@ -231,6 +231,7 @@ fn build_sampler(model: &LlamaModel, req: &GenerateRequest, seed: u32) -> LlamaS
     // Penalties (repeat, frequency, presence)
     if s.repeat_penalty != 1.0 || s.frequency_penalty != 0.0 || s.presence_penalty != 0.0 {
         samplers.push(LlamaSampler::penalties(
+            model.n_vocab(),
             64, // look-back window
             s.repeat_penalty,
             s.frequency_penalty,
@@ -276,10 +277,7 @@ fn generate_blocking(
     req: &GenerateRequest,
 ) -> Result<String> {
     let prompt = build_prompt(req);
-    let tokens = loaded
-        .model
-        .str_to_token(&prompt, AddBos::Always)
-        .map_err(|e| InferenceError::GenerationError(format!("Tokenization failed: {e}")))?;
+    let tokens = tokenize_prompt(&loaded.model, &prompt)?;
 
     let n_ctx = config.context_length;
     let n_threads = config.threads.unwrap_or(num_cpus() as u32);
@@ -302,10 +300,10 @@ fn generate_blocking(
     decode_prompt(&mut ctx, &tokens, config.batch_size)?;
     // One token per decode from here on.
     let mut batch = LlamaBatch::new(1, 1);
-    let mut decoder = encoding_rs::UTF_8.new_decoder();
+    let mut pending_utf8 = Vec::new();
 
     let mut output = String::new();
-    let eos = loaded.model.token_eos();
+    let vocab = loaded.model.vocab();
 
     // n_decoded is the absolute context position: prompt length plus however
     // many tokens have been emitted so far.
@@ -313,11 +311,11 @@ fn generate_blocking(
         let token = sampler.sample(&ctx, -1);
         sampler.accept(token);
 
-        if token == eos || loaded.model.is_eog_token(token) {
+        if token == vocab.eos() || vocab.is_eog(token) {
             break;
         }
 
-        let piece = token_to_string(&loaded.model, token, &mut decoder);
+        let piece = token_to_string(&loaded.model, token, &mut pending_utf8);
         output.push_str(&piece);
 
         // Check stop sequences
@@ -352,10 +350,7 @@ fn stream_blocking(
     tx: &tokio::sync::mpsc::Sender<Result<Token>>,
 ) -> Result<()> {
     let prompt = build_prompt(req);
-    let tokens = loaded
-        .model
-        .str_to_token(&prompt, AddBos::Always)
-        .map_err(|e| InferenceError::GenerationError(format!("Tokenization failed: {e}")))?;
+    let tokens = tokenize_prompt(&loaded.model, &prompt)?;
 
     let n_ctx = config.context_length;
     let n_threads = config.threads.unwrap_or(num_cpus() as u32);
@@ -378,20 +373,20 @@ fn stream_blocking(
     decode_prompt(&mut ctx, &tokens, config.batch_size)?;
     // One token per decode from here on.
     let mut batch = LlamaBatch::new(1, 1);
-    let mut decoder = encoding_rs::UTF_8.new_decoder();
+    let mut pending_utf8 = Vec::new();
 
-    let eos = loaded.model.token_eos();
+    let vocab = loaded.model.vocab();
     let mut accumulated = String::new();
 
     for n_decoded in (tokens.len() as i32..).take(max_new) {
         let token = sampler.sample(&ctx, -1);
         sampler.accept(token);
 
-        if token == eos || loaded.model.is_eog_token(token) {
+        if token == vocab.eos() || vocab.is_eog(token) {
             break;
         }
 
-        let piece = token_to_string(&loaded.model, token, &mut decoder);
+        let piece = token_to_string(&loaded.model, token, &mut pending_utf8);
 
         accumulated.push_str(&piece);
 
@@ -429,19 +424,57 @@ fn stream_blocking(
     Ok(())
 }
 
-/// Convert a token to a string using the non-deprecated `token_to_piece` API.
+/// Tokenize the full prompt, letting the vocab add BOS/EOS as the model is
+/// configured to and parsing special tokens emitted by the chat template.
+fn tokenize_prompt(
+    model: &LlamaModel,
+    prompt: &str,
+) -> Result<Vec<llama_cpp_2::token::LlamaToken>> {
+    let tokens = model.vocab().tokenize(prompt.as_bytes(), true, true);
+    if tokens.is_empty() {
+        return Err(InferenceError::GenerationError(
+            "Tokenization produced no tokens".into(),
+        ));
+    }
+    Ok(tokens)
+}
+
+/// Convert a token to text, carrying incomplete UTF-8 across calls.
 ///
-/// The decoder must live for the whole generation: an emoji or CJK character
-/// is often split across two tokens, and a fresh decoder per token dropped the
-/// incomplete bytes, so those characters vanished from the output.
+/// `pending` must live for the whole generation: an emoji or CJK character
+/// is often split across two tokens, and decoding each token on its own
+/// turned those halves into U+FFFD or dropped them.
 fn token_to_string(
     model: &LlamaModel,
     token: llama_cpp_2::token::LlamaToken,
-    decoder: &mut encoding_rs::Decoder,
+    pending: &mut Vec<u8>,
 ) -> String {
-    model
-        .token_to_piece(token, decoder, true, None)
-        .unwrap_or_default()
+    pending.extend(model.vocab().token_to_piece(token, true, None));
+    take_complete_utf8(pending)
+}
+
+/// Remove and return the longest valid UTF-8 prefix of `pending`, leaving an
+/// incomplete trailing sequence for the next token. Bytes that can never
+/// become valid are replaced with U+FFFD so they cannot block output forever.
+fn take_complete_utf8(pending: &mut Vec<u8>) -> String {
+    match std::str::from_utf8(pending) {
+        Ok(s) => {
+            let out = s.to_owned();
+            pending.clear();
+            out
+        }
+        Err(e) if e.error_len().is_none() => {
+            let valid = e.valid_up_to();
+            let out = String::from_utf8_lossy(&pending[..valid]).into_owned();
+            pending.drain(..valid);
+            out
+        }
+        Err(_) => {
+            let out = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            out
+        }
+    }
 }
 
 /// How many new tokens fit after the prompt. llama.cpp fails (or with some
@@ -518,6 +551,33 @@ fn num_cpus() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_split_across_tokens_is_carried_over() {
+        // "🐝" is F0 9F 90 9D; models often emit it as two tokens.
+        let mut pending = vec![0xF0, 0x9F];
+        assert_eq!(take_complete_utf8(&mut pending), "");
+        assert_eq!(pending, vec![0xF0, 0x9F]);
+        pending.extend([0x90, 0x9D, b'!']);
+        assert_eq!(take_complete_utf8(&mut pending), "🐝!");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn utf8_valid_prefix_emitted_before_partial_char() {
+        let mut pending = b"hi ".to_vec();
+        pending.extend([0xE4, 0xB8]); // first two bytes of "中"
+        assert_eq!(take_complete_utf8(&mut pending), "hi ");
+        pending.push(0xAD);
+        assert_eq!(take_complete_utf8(&mut pending), "中");
+    }
+
+    #[test]
+    fn utf8_invalid_bytes_do_not_block_output() {
+        let mut pending = vec![b'a', 0xFF, b'b'];
+        assert_eq!(take_complete_utf8(&mut pending), "a\u{FFFD}b");
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn test_llamacpp_backend_metadata() {
