@@ -5,6 +5,37 @@ All notable changes to HiveBear are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-10
+
+Joining the mesh now works, and is one click away.
+
+### Added
+- Desktop: "Join the mesh when I finish" on the welcome screen (off by
+  default), and "Join the hive" after your first chat joins in one click.
+- Desktop: the Dashboard shows how many peers are online across the
+  network, even before you join.
+- Desktop: when the mesh is offline, the Mesh page says why.
+
+### Fixed
+- `hivebear contribute` dropped off the network after five minutes while
+  still showing "Contributing (active)". It now stays registered and shows
+  its real status.
+- Contributors could never join a swarm: matchmaking was always refused.
+- Desktop: the Settings mesh switch didn't start or stop anything. It now
+  joins or leaves immediately.
+- Chat prompts for Llama 3 models started with two BOS tokens, which hurt
+  replies.
+- `contribute --model` showed the wrong model's name and size.
+
+### Changed
+- llama.cpp bindings updated to llama-cpp-2 0.1.159 (thanks @cyrill62),
+  which supports newer CUDA drivers.
+- No relay server is configured by default; the old default never existed.
+
+### Security
+- Updated rusqlite (bundled SQLite 3.54), serde_json, url, cookie,
+  quinn-udp and others for new RustSec advisories.
+
 ## [0.1.13] - 2026-11-03
 
 Long prompts no longer crash the local server, and desktop settings stick.
