@@ -424,13 +424,22 @@ fn stream_blocking(
     Ok(())
 }
 
-/// Tokenize the full prompt, letting the vocab add BOS/EOS as the model is
-/// configured to and parsing special tokens emitted by the chat template.
+/// Tokenize the full prompt, parsing the special tokens the chat template
+/// emits, and add BOS only if the model wants one and the template has not
+/// already written it.
+///
+/// Letting llama.cpp add special tokens as well gave Llama 3 prompts two BOS
+/// tokens (its template starts with `{{- bos_token }}`), which llama.cpp
+/// warns about on every request and which degrades output.
 fn tokenize_prompt(
     model: &LlamaModel,
     prompt: &str,
 ) -> Result<Vec<llama_cpp_2::token::LlamaToken>> {
-    let tokens = model.vocab().tokenize(prompt.as_bytes(), true, true);
+    let vocab = model.vocab();
+    let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
+    if vocab.should_add_bos() && tokens.first() != Some(&vocab.bos()) {
+        tokens.insert(0, vocab.bos());
+    }
     if tokens.is_empty() {
         return Err(InferenceError::GenerationError(
             "Tokenization produced no tokens".into(),
