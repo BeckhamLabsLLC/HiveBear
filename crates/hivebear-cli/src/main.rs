@@ -2774,20 +2774,28 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator: 
     println!();
 
     // Step 2: Determine model
+    // With --model, the plan's name and size describe a different model, so
+    // they were printed next to the override's id ("Llama 3.2 3B
+    // (llama-3.2-1b)"). Show only what we actually know.
+    let overridden = model_override.is_some();
     let model_id = model_override.unwrap_or_else(|| plan.recommended_model.clone());
+    let model_name = if overridden {
+        model_id.clone()
+    } else {
+        plan.recommended_model_name.clone()
+    };
     println!("{}", "Step 2/4: Selecting model...".cyan());
-    println!(
-        "  {} {} ({})",
-        "Model:".bold(),
-        plan.recommended_model_name,
-        model_id
-    );
-    println!(
-        "  {} {} | {} layers serviceable locally",
-        "Size:".bold(),
-        format_bytes(plan.model_size_bytes),
-        plan.max_layers_serviceable
-    );
+    if overridden {
+        println!("  {} {}", "Model:".bold(), model_id);
+    } else {
+        println!("  {} {} ({})", "Model:".bold(), model_name, model_id);
+        println!(
+            "  {} {} | {} layers serviceable locally",
+            "Size:".bold(),
+            format_bytes(plan.model_size_bytes),
+            plan.max_layers_serviceable
+        );
+    }
     println!();
 
     // Step 3: Connect to coordinator and matchmake
@@ -2801,9 +2809,11 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator: 
     // Built after the identity exists: registering without a signature is
     // rejected, and this is the contributor path — if it cannot register,
     // nobody can join the mesh.
-    let coordinator = hivebear_mesh::discovery::server::CoordinationServerClient::with_identity(
-        coordinator_url.clone(),
-        std::sync::Arc::new(identity.clone()),
+    let coordinator = std::sync::Arc::new(
+        hivebear_mesh::discovery::server::CoordinationServerClient::with_identity(
+            coordinator_url.clone(),
+            std::sync::Arc::new(identity.clone()),
+        ),
     );
     let node_id_hex = identity.node_id.to_hex();
     let listen_addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
@@ -2825,13 +2835,58 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator: 
         draft_capability: None,
     };
 
-    if let Err(e) = coordinator.register(&local_info).await {
-        eprintln!(
-            "{}: {e}",
-            "Warning: Could not register with coordinator".yellow()
-        );
-        eprintln!("{}", "Running in standalone mode.".dimmed());
+    hivebear_core::usage::send_usage_event_once(hivebear_core::usage::EVENT_MESH_JOIN_ATTEMPTED)
+        .await;
+    let registered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    match coordinator.register(&local_info).await {
+        Ok(()) => {
+            registered.store(true, std::sync::atomic::Ordering::Relaxed);
+            tokio::spawn(hivebear_core::usage::send_usage_event_once(
+                hivebear_core::usage::EVENT_MESH_REGISTERED,
+            ));
+        }
+        Err(e) => {
+            eprintln!(
+                "{}: {e}",
+                "Warning: Could not register with coordinator".yellow()
+            );
+            eprintln!("{}", "Will keep retrying every minute.".dimmed());
+        }
     }
+
+    // Keep the registration alive. This used to register once and never
+    // heartbeat, so the coordinator evicted every contributor after five
+    // minutes while this screen kept saying "Contributing (active)".
+    let heartbeat_task = {
+        let coordinator = coordinator.clone();
+        let registered = registered.clone();
+        let local_info = local_info.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await; // the first tick fires immediately
+            loop {
+                interval.tick().await;
+                let ok = match coordinator.heartbeat().await {
+                    Ok(()) => true,
+                    // Unknown to the coordinator (restart, eviction, or the
+                    // first register failed): register again.
+                    Err(_) => coordinator.register(&local_info).await.is_ok(),
+                };
+                let was = registered.swap(ok, std::sync::atomic::Ordering::Relaxed);
+                if ok && !was {
+                    println!("  {} registered with the coordinator", "Network:".bold());
+                    tokio::spawn(hivebear_core::usage::send_usage_event_once(
+                        hivebear_core::usage::EVENT_MESH_REGISTERED,
+                    ));
+                } else if !ok && was {
+                    eprintln!(
+                        "  {} lost contact with the coordinator; retrying every minute",
+                        "Network:".yellow().bold()
+                    );
+                }
+            }
+        })
+    };
 
     // Try matchmaking
     let matchmake_result = coordinator
@@ -2988,13 +3043,16 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator: 
     println!("{}", "━".repeat(52).dimmed());
     println!();
     println!("  {} {}", "Node:".bold(), &node_id_hex[..16]);
-    println!("  {} {} (active)", "Status:".bold(), "Contributing".green());
-    println!(
-        "  {} {} — {}",
-        "Model:".bold(),
-        plan.recommended_model_name,
-        model_id
-    );
+    if registered.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("  {} {} (active)", "Status:".bold(), "Contributing".green());
+    } else {
+        println!(
+            "  {} {} (not registered yet; peers cannot find this node)",
+            "Status:".bold(),
+            "Serving locally".yellow()
+        );
+    }
+    println!("  {} {}", "Model:".bold(), model_name);
     println!(
         "  {} {:.1} TFLOPS",
         "Contributing:".bold(),
@@ -3016,6 +3074,7 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator: 
 
     println!();
     println!("{}", "Stopping contribution...".yellow());
+    heartbeat_task.abort();
 
     // Leave swarm and deregister
     if let Ok(result) = &matchmake_result {

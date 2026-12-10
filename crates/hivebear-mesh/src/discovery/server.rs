@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ed25519_dalek::Signer;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use super::PeerDiscovery;
 use crate::error::{MeshError, Result};
@@ -172,7 +172,15 @@ impl PeerDiscovery for CoordinationServerClient {
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                warn!("Registration failed: {status} — {body}");
+                // The coordinator answered and said no. Short of rate
+                // limiting, that is a bug on one side or the other, and as a
+                // warning it never reached Sentry: nobody could tell whether
+                // anyone had tried to join and been refused.
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    warn!("Registration rate limited: {status}");
+                } else {
+                    error!("Registration rejected by the coordination server: {status} — {body}");
+                }
                 Err(MeshError::Discovery(format!(
                     "Coordination server returned {status}"
                 )))
@@ -304,6 +312,13 @@ impl PeerDiscovery for CoordinationServerClient {
         if info.is_none() {
             return Ok(());
         }
+        // Never registered (offline, or rate limited on the way up): the
+        // server has no row for us and would only answer 401.
+        if self.auth_token.lock().await.is_none() {
+            drop(info);
+            *self.node_info.lock().await = None;
+            return Ok(());
+        }
 
         // The server takes {"node_id": ...} plus a bearer token. This sent
         // neither, so it could not identify the caller and every deregister
@@ -357,9 +372,12 @@ impl CoordinationServerClient {
             body["preferred_model"] = serde_json::json!(model);
         }
 
+        // /matchmake and /swarms/* authenticate the caller and check it is
+        // the node_id in the body. These sent no credentials, so every call
+        // was a 401 and no contributor could ever join a swarm.
         let resp = self
-            .http
-            .post(&url)
+            .authed(self.http.post(&url))
+            .await
             .json(&body)
             .send()
             .await
@@ -392,9 +410,12 @@ impl CoordinationServerClient {
             "layers_to": layers_to,
         });
 
+        // /matchmake and /swarms/* authenticate the caller and check it is
+        // the node_id in the body. These sent no credentials, so every call
+        // was a 401 and no contributor could ever join a swarm.
         let resp = self
-            .http
-            .post(&url)
+            .authed(self.http.post(&url))
+            .await
             .json(&body)
             .send()
             .await
@@ -415,9 +436,12 @@ impl CoordinationServerClient {
         let url = format!("{}/swarms/{}/leave", self.base_url, swarm_id);
         let body = serde_json::json!({ "node_id": node_id });
 
+        // /matchmake and /swarms/* authenticate the caller and check it is
+        // the node_id in the body. These sent no credentials, so every call
+        // was a 401 and no contributor could ever join a swarm.
         let resp = self
-            .http
-            .post(&url)
+            .authed(self.http.post(&url))
+            .await
             .json(&body)
             .send()
             .await

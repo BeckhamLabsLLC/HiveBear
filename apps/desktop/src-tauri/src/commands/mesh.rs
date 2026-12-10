@@ -81,6 +81,10 @@ pub struct MeshConnectionStatus {
 /// turns it on and remembers to rejoin at the next launch.
 #[tauri::command]
 pub fn join_mesh(state: State<'_, AppState>) -> CmdResult<MeshConnectionStatus> {
+    // Funnel step: how many installs ever try, versus `mesh_registered`.
+    tauri::async_runtime::spawn(hivebear_core::usage::send_usage_event_once(
+        hivebear_core::usage::EVENT_MESH_JOIN_ATTEMPTED,
+    ));
     set_mesh_opt_in(&state, true)?;
     state.start_mesh()?;
     get_mesh_connection_status(state)
@@ -128,7 +132,13 @@ pub fn get_mesh_connection_status(state: State<'_, AppState>) -> CmdResult<MeshC
             registered: n.is_registered(),
             peer_count: n.peer_count(),
             node_id: Some(n.local_id.to_hex()),
-            last_error,
+            // A failed start wins; otherwise say why the coordinator has not
+            // accepted us, so "Mesh offline" comes with a reason.
+            last_error: last_error.or_else(|| {
+                (n.is_running() && !n.is_registered())
+                    .then(|| n.registration_error())
+                    .flatten()
+            }),
         }),
         None => Ok(MeshConnectionStatus {
             running: false,
@@ -138,4 +148,60 @@ pub fn get_mesh_connection_status(state: State<'_, AppState>) -> CmdResult<MeshC
             last_error,
         }),
     }
+}
+
+/// How long a network-wide peer count is reused before asking again.
+///
+/// Every open desktop polling the coordinator every 15s would keep the Fly
+/// machine from ever suspending, so this is deliberately slow.
+const NETWORK_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+static NETWORK_COUNT: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// Peers seen by the coordination server in the last five minutes, across
+/// the whole network. `None` when the coordinator cannot be reached.
+///
+/// The local status only knows about peers this node is connected to, which
+/// is zero for everyone who has not joined; this is the number that tells a
+/// new user whether anyone is out there.
+#[tauri::command]
+pub async fn get_network_peer_count(state: State<'_, AppState>) -> CmdResult<Option<u64>> {
+    if let Some((at, n)) = *NETWORK_COUNT.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < NETWORK_COUNT_TTL {
+            return Ok(Some(n));
+        }
+    }
+    let base = state
+        .config
+        .lock()
+        .map_err(|_| String::from("Config lock poisoned"))?
+        .mesh
+        .coordination_server
+        .trim_end_matches('/')
+        .to_string();
+    let n = fetch_active_peers(&base).await;
+    if let Some(n) = n {
+        *NETWORK_COUNT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), n));
+    }
+    Ok(n)
+}
+
+async fn fetch_active_peers(base: &str) -> Option<u64> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let body: serde_json::Value = client
+        .get(format!("{base}/dashboard"))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    body.get("active_peers")?.as_u64()
 }
